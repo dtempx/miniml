@@ -1198,4 +1198,65 @@ describe("WHERE expansion cascade", () => {
         expect(sql).to.include("s.store_id = 5");
         expect(sql).to.not.include("s.s.store_id");
     });
+
+    it("does not expand a key inside an earlier substitution when both keys are referenced", () => {
+        // reported_gtin is defined BEFORE product_identifiers and its SQL mentions
+        // c.product_identifiers. With both keys in the WHERE, a sequential per-key rewrite
+        // expanded reported_gtin first and then rewrote the text it produced, yielding
+        // c.TO_JSON(c.product_identifiers):upc.
+        const model = createModel({
+            dialect: "snowflake",
+            from: "db.schema.t AS c",
+            dimensions: {
+                reported_gtin: { description: "derived barcode", sql: "COALESCE(c.product_identifiers:upc, c.product_identifiers:gtin)::VARCHAR" },
+                product_identifiers: { description: "identifier bag", sql: "TO_JSON(c.product_identifiers)" }
+            },
+            measures: {
+                count: { description: "row count", sql: "COUNT(*)" }
+            }
+        });
+        const sql = renderQuery(model, {
+            measures: ["count"],
+            where: "reported_gtin IS NOT NULL AND product_identifiers IS NOT NULL"
+        });
+        expect(sql).to.include("COALESCE(c.product_identifiers:upc, c.product_identifiers:gtin)::VARCHAR IS NOT NULL");
+        expect(sql).to.include("AND TO_JSON(c.product_identifiers) IS NOT NULL");
+        expect(sql).to.not.include("c.TO_JSON(");
+    });
+});
+
+describe("WHERE expansion of SQL containing $", () => {
+    let model: MinimlModel;
+
+    before(() =>
+        model = createModel({
+            dialect: "snowflake",
+            from: "db.schema.t AS c",
+            dimensions: {
+                status: { description: "raw status", sql: "c.status" },
+                status_kind: { description: "numeric code or text", sql: "CASE WHEN RLIKE(c.status, '^[0-9]+$') THEN 'code' ELSE 'text' END" },
+                price_label: { description: "price with currency sign", sql: "CONCAT('$&', c.price, '$1')" }
+            },
+            measures: {
+                count: { description: "row count", sql: "COUNT(*)" }
+            }
+        }));
+
+    it("keeps a regex anchor followed by a quote ($') verbatim", () => {
+        // Passing the SQL to replaceAll as a replacement STRING made $' expand to the
+        // text after the match, so this rendered as RLIKE(c.status, '^[0-9]+ = 'code')...
+        const sql = renderQuery(model, {
+            measures: ["count"],
+            where: "status_kind = 'code'"
+        });
+        expect(sql).to.include("CASE WHEN RLIKE(c.status, '^[0-9]+$') THEN 'code' ELSE 'text' END = 'code'");
+    });
+
+    it("keeps $& and $1 verbatim", () => {
+        const sql = renderQuery(model, {
+            measures: ["count"],
+            where: "price_label = 'x'"
+        });
+        expect(sql).to.include("CONCAT('$&', c.price, '$1') = 'x'");
+    });
 });
